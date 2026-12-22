@@ -1,0 +1,270 @@
+name: Build BOINC OS Lite
+on:
+  workflow_dispatch:
+  push:
+    branches: [main]
+    paths: [.github/workflows/build.yml]
+
+permissions:
+  contents: write
+
+jobs:
+  iso:
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - { arch: amd64, runner: ubuntu-latest }
+          - { arch: arm64, runner: ubuntu-24.04-arm }
+    runs-on: ${{ matrix.runner }}
+    steps:
+      - name: Tao script boinc-menu
+        run: |
+          cat > boinc-menu.sh <<'MENU'
+          #!/bin/bash
+          # BOINC OS Lite: tren ISO thi cai dat, tren may da cai thi cau hinh va kiem tra
+          set -u
+          DATA=/var/lib/boinc-client
+
+          die()  { echo "LOI: $*"; exit 1; }
+          bc()   { (cd "$DATA" && boinccmd "$@" 2>&1); }
+
+          detect() {
+            CORES=$(nproc)
+            RAM_MB=$(awk '/MemTotal/{print int($2/1024)}' /proc/meminfo)
+            echo "CPU: $CORES core | RAM: ${RAM_MB} MB"
+            lsblk -dno NAME,SIZE,TYPE | awk '$3=="disk"{print "Disk: /dev/"$1" "$2}'
+          }
+
+          install_os() {
+            detect
+            (( RAM_MB >= 900 )) || die "Can it nhat 1 GB RAM"
+            mapfile -t DISKS < <(lsblk -dnpo NAME,TYPE | awk '$2=="disk"{print $1}' | grep -Ev '/(fd|zram|ram)')
+            SRC=$(findmnt -no SOURCE /run/live/medium)
+            [[ -n $SRC ]] || die "Khong xac dinh duoc o cai dat, dung lai cho an toan"
+            USB=$(lsblk -no PKNAME "$SRC" | head -1); USB=/dev/${USB:-${SRC#/dev/}}
+            mapfile -t DISKS < <(printf '%s\n' "${DISKS[@]}" | grep -vx -e "$USB" -e '')
+            (( ${#DISKS[@]} )) || die "Khong thay o dia"
+            DISK=${DISKS[0]}
+            if (( ${#DISKS[@]} > 1 )); then
+              echo "Chon o dia de cai:"
+              select DISK in "${DISKS[@]}"; do [[ -n $DISK ]] && break; done
+            fi
+            [[ -n ${DISK:-} ]] || die "Chua chon o dia"
+            SIZE_GB=$(( $(blockdev --getsize64 "$DISK") / 1073741824 ))
+            (( SIZE_GB >= 8 )) || die "O dia can tu 8 GB"
+            read -rp "XOA TOAN BO $DISK (${SIZE_GB} GB). Go YES de cai: " ok
+            [[ $ok == YES ]] || die "Da huy"
+
+            parted -s "$DISK" mklabel gpt mkpart bios 1MiB 3MiB set 1 bios_grub on mkpart esp fat32 3MiB 67MiB set 2 esp on mkpart root ext4 67MiB 100% || die "Chia o that bai"
+            udevadm settle
+            mapfile -t P < <(lsblk -lnpo NAME,TYPE "$DISK" | awk '$2=="part"{print $1}')
+            ESP=${P[1]}; PART=${P[2]}
+            mkfs.vfat -F32 "$ESP" >/dev/null || die "Format EFI that bai"
+            mkfs.ext4 -Fq "$PART" || die "Format that bai"
+            mount "$PART" /mnt || die "Mount that bai"
+
+            echo "Dang chep he thong..."
+            rsync -aHAX --exclude={"/proc/*","/sys/*","/dev/*","/run/*","/tmp/*","/mnt/*","/media/*","/usr/lib/live/mount/*"} / /mnt/ || die "Chep that bai"
+            ls /mnt/boot/vmlinuz-* >/dev/null 2>&1 || die "Khong co kernel trong /boot"
+
+            echo "UUID=$(blkid -s UUID -o value "$PART") / ext4 defaults,noatime 0 1" > /mnt/etc/fstab
+            mkdir -p /mnt/boot/efi
+            echo "UUID=$(blkid -s UUID -o value "$ESP") /boot/efi vfat umask=0077 0 1" >> /mnt/etc/fstab
+            # Swap theo RAM, chi tao khi o du lon
+            SWAP_MB=$(( RAM_MB < 4096 ? RAM_MB : 4096 ))
+            if (( SIZE_GB >= 16 )); then
+              dd if=/dev/zero of=/mnt/swapfile bs=1M count="$SWAP_MB" status=none
+              chmod 600 /mnt/swapfile; mkswap -q /mnt/swapfile
+              echo "/swapfile none swap sw 0 0" >> /mnt/etc/fstab
+            fi
+
+            : > /mnt/etc/machine-id
+            rm -f "/mnt$DATA/client_state.xml" "/mnt$DATA/client_state_prev.xml"
+            ln -sf ../run/systemd/resolve/stub-resolv.conf /mnt/etc/resolv.conf
+
+            for d in dev proc sys; do mount --rbind /$d /mnt/$d; mount --make-rslave /mnt/$d; done
+            chroot /mnt apt-get purge -y 'live-*' || die "Go goi live that bai"
+            chroot /mnt update-initramfs -u -k all || die "Tao initramfs that bai"
+            ARCH=$(dpkg --print-architecture)
+            if [[ $ARCH == amd64 ]]; then
+              chroot /mnt grub-install --target=i386-pc "$DISK" || die "Cai GRUB that bai"
+              EFI=x86_64-efi
+            else
+              EFI=arm64-efi
+            fi
+            mount "$ESP" /mnt/boot/efi || die "Mount EFI that bai"
+            chroot /mnt grub-install --target="$EFI" --efi-directory=/boot/efi --removable --no-nvram || die "Cai GRUB UEFI that bai"
+            chroot /mnt update-grub || die "Tao menu GRUB that bai"
+
+            sync; umount -R /mnt
+            read -rp "Xong! Rut USB/thao ISO roi nhan Enter de khoi dong lai."
+            reboot
+          }
+
+          # Dat gioi han CPU/RAM/disk theo may, chay lai moi lan mo may
+          tune() {
+            detect
+            DISK_GB=$(df -BG --output=size / | tail -1 | tr -dc 0-9)
+            RAM_PCT=$(( RAM_MB < 2048 ? 60 : RAM_MB < 8192 ? 75 : 90 ))
+            MAX_GB=$(( DISK_GB * 70 / 100 ))
+            cat > "$DATA/global_prefs_override.xml" <<XML
+          <global_preferences>
+            <run_if_user_active>1</run_if_user_active>
+            <run_on_batteries>1</run_on_batteries>
+            <max_ncpus_pct>100</max_ncpus_pct>
+            <cpu_usage_limit>100</cpu_usage_limit>
+            <ram_max_used_busy_pct>$RAM_PCT</ram_max_used_busy_pct>
+            <ram_max_used_idle_pct>$RAM_PCT</ram_max_used_idle_pct>
+            <disk_max_used_gb>$MAX_GB</disk_max_used_gb>
+            <disk_min_free_gb>1</disk_min_free_gb>
+          </global_preferences>
+          XML
+            chown boinc:boinc "$DATA/global_prefs_override.xml"
+            bc --read_global_prefs_override >/dev/null
+          }
+
+          attached() {
+            bc --acct_mgr info | grep -Eq 'URL: *https?://' && return 0
+            bc --get_project_status | grep -q 'master URL:'
+          }
+
+          login() {
+            echo; echo "1) Account manager (Science United, BAM!)"; echo "2) Du an truc tiep"
+            read -rp "Chon [1]: " type
+            if [[ ${type:-1} == 2 ]]; then
+              read -rp "Link du an: " URL
+            else
+              read -rp "Link [https://scienceunited.org/]: " URL
+              URL=${URL:-https://scienceunited.org/}
+            fi
+            read -rp "Email: " EMAIL
+            read -rsp "Mat khau: " PASS; echo
+            [[ -n $URL && -n $EMAIL && -n $PASS ]] || { echo "Khong duoc de trong"; return 1; }
+
+            if [[ ${type:-1} == 2 ]]; then
+              out=$(bc --lookup_account "$URL" "$EMAIL" "$PASS")
+              KEY=$(sed -n 's/^account key: *//p' <<<"$out")
+              [[ -n $KEY ]] || { echo "$out"; return 1; }
+              bc --project_attach "$URL" "$KEY"
+            else
+              bc --acct_mgr attach "$URL" "$EMAIL" "$PASS"
+            fi
+            unset PASS
+            sleep 10
+            attached
+          }
+
+          check() {
+            echo "Cho BOINC va mang..."
+            systemctl start boinc-client
+            for _ in {1..30}; do bc --client_version >/dev/null && break; sleep 2; done
+            for _ in {1..30}; do getent hosts boinc.berkeley.edu >/dev/null && break; sleep 2; done
+            getent hosts boinc.berkeley.edu >/dev/null || echo "CANH BAO: chua co mang (kiem tra Virtual Switch)"
+            tune
+            until attached; do
+              echo "Chua dang nhap du an nao."
+              login || echo "Dang nhap that bai, thu lai (Ctrl+C de thoat)."
+            done
+            bc --acct_mgr sync >/dev/null
+            bc --acct_mgr info
+            bc --get_task_summary
+            echo "Go 'boinc-menu' de kiem tra lai."
+          }
+
+          [[ $EUID -eq 0 ]] || die "Can chay bang root"
+          if grep -q 'boot=live' /proc/cmdline; then install_os; else check; fi
+          MENU
+
+      - name: Build ISO (Debian 13)
+        run: |
+          cat > build.sh <<'BUILD'
+          set -euxo pipefail
+          apt-get update
+          apt-get install -y live-build
+          mkdir /build && cd /build
+          if [ "$ARCH" = amd64 ]; then
+            BOOT="syslinux,grub-efi"; GRUB="grub-pc-bin grub-efi-amd64-bin"
+          else
+            BOOT="grub-efi"; GRUB="grub-efi-arm64-bin"
+          fi
+          lb config \
+            --distribution trixie \
+            --architectures "$ARCH" \
+            --binary-images iso-hybrid \
+            --bootloaders "$BOOT" \
+            --debian-installer none \
+            --apt-recommends false \
+            --memtest none \
+            --apt-indices false \
+            --firmware-chroot false \
+            --firmware-binary false \
+            --chroot-squashfs-compression-type xz \
+            --bootappend-live "boot=live components live-config.noautologin"
+
+          cat > config/package-lists/boinc.list.chroot <<L
+          boinc-client
+          ca-certificates
+          systemd-resolved
+          iproute2
+          parted
+          rsync
+          e2fsprogs
+          dosfstools
+          grub2-common
+          initramfs-tools
+          L
+
+          echo "$GRUB" | tr ' ' '\n' >> config/package-lists/boinc.list.chroot
+
+          I=config/includes.chroot
+          mkdir -p $I/usr/local/sbin $I/etc/systemd/network $I/etc/systemd/system/getty@tty1.service.d $I/root config/hooks/normal
+          install -m755 /src/boinc-menu.sh $I/usr/local/sbin/boinc-menu
+          printf '[Match]\nName=en* eth*\n[Network]\nDHCP=yes\n' > $I/etc/systemd/network/20-dhcp.network
+          printf '[Service]\nExecStart=\nExecStart=-/sbin/agetty --autologin root --noclear %%I $TERM\n' > $I/etc/systemd/system/getty@tty1.service.d/zz-boinc.conf
+          echo '[ "$(tty)" = /dev/tty1 ] && /usr/local/sbin/boinc-menu' > $I/root/.profile
+          printf '#!/bin/sh\nsystemctl enable systemd-networkd systemd-resolved boinc-client\n' > config/hooks/normal/0100-boinc.hook.chroot
+          cat > config/hooks/normal/0900-slim.hook.chroot <<'SLIM'
+          #!/bin/sh
+          rm -rf /usr/share/doc/* /usr/share/man/* /usr/share/info/* /usr/share/locale/*
+          systemctl mask apt-daily.timer apt-daily-upgrade.timer man-db.timer
+          mkdir -p /etc/systemd/journald.conf.d
+          printf '[Journal]\nStorage=volatile\nRuntimeMaxUse=16M\n' > /etc/systemd/journald.conf.d/slim.conf
+          rm -rf /var/cache/apt/*.bin /var/cache/debconf/*-old /var/log/*.log
+          for m in /usr/lib/modules/*; do
+            for d in sound drivers/media drivers/bluetooth net/bluetooth drivers/net/wireless net/wireless drivers/staging drivers/infiniband drivers/isdn drivers/atm drivers/comedi drivers/nfc drivers/iio drivers/firewire drivers/parport drivers/pcmcia drivers/mtd net/mac80211 net/nfc net/can; do
+              rm -rf "$m/kernel/$d"
+            done
+            depmod "$(basename "$m")"
+          done
+          apt-get clean
+          SLIM
+          chmod +x config/hooks/normal/*.hook.chroot
+
+          lb build
+          cp *.iso "/src/boincos-$ARCH.iso"
+          BUILD
+          docker run --rm --privileged -e ARCH=${{ matrix.arch }} -v "$PWD:/src" debian:trixie bash /src/build.sh
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: iso-${{ matrix.arch }}
+          path: boincos-${{ matrix.arch }}.iso
+          compression-level: 0
+
+  release:
+    needs: iso
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          merge-multiple: true
+      - name: Dang ISO len Releases
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+        run: |
+          sha256sum *.iso > SHA256SUMS
+          ls -lh *.iso
+          gh release create "v${{ github.run_number }}" *.iso SHA256SUMS \
+            --title "BOINC OS Lite v${{ github.run_number }}" --notes "amd64: BIOS + UEFI. arm64: UEFI" --target "$GITHUB_SHA" --latest
