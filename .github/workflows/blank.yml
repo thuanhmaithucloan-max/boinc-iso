@@ -326,6 +326,12 @@ jobs:
             cat "$log"
           }
 
+          check() { # $1=file log, $2=dong bao thanh cong
+            grep -q "BOINCTEST: $2" "$1" && return 0
+            echo "===== KHONG THAY $2 trong $1 ====="
+            grep -a -B40 -m1 "LOI:" "$1" || grep -a -B60 -m1 "systemd-shutdown" "$1" || tail -60 "$1"
+            exit 1
+          }
           FIRMWARE="uefi"
           [ "$ARCH" = amd64 ] && FIRMWARE="bios uefi"
           for fw in $FIRMWARE; do
@@ -334,10 +340,10 @@ jobs:
             [ "$ARCH" = arm64 ] && CD=(-drive "file=$ISO,if=none,id=cd,media=cdrom,readonly=on" -device usb-storage,drive=cd)
             qemu-img create -f qcow2 disk.qcow2 10G
             run "install-$fw" "$fw" -drive file=disk.qcow2,if=virtio "${CD[@]}"
-            grep -q "BOINCTEST: INSTALL_OK" "install-$fw.log"
+            check "install-$fw.log" INSTALL_OK
             echo "=== $ARCH / $fw: khoi dong tu o dia ==="
             run "boot-$fw" "$fw" -drive file=disk.qcow2,if=virtio
-            grep -q "BOINCTEST: BOOT_OK" "boot-$fw.log"
+            check "boot-$fw.log" BOOT_OK
           done
           TEST
           bash test.sh ${{ matrix.arch }}
@@ -357,6 +363,7 @@ jobs:
 
   release:
     needs: iso
+    if: ${{ !cancelled() }}
     runs-on: ubuntu-latest
     steps:
       - uses: actions/download-artifact@v4
