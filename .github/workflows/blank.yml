@@ -26,7 +26,13 @@ jobs:
           set -u
           DATA=/var/lib/boinc-client
 
-          die()  { echo "LOI: $*"; exit 1; }
+          # Che do test tu dong: CHI bat khi may ao QEMU cua workflow gan serial "boinctest"
+          TEST=0; grep -qx boinctest /sys/class/dmi/id/product_serial 2>/dev/null && TEST=1
+          die() {
+            echo "LOI: $*"
+            if (( TEST )); then echo "BOINCTEST: FAIL"; systemctl poweroff; fi
+            exit 1
+          }
           bc()   { (cd "$DATA" && boinccmd "$@" 2>&1); }
 
           detect() {
@@ -34,6 +40,22 @@ jobs:
             RAM_MB=$(awk '/MemTotal/{print int($2/1024)}' /proc/meminfo)
             echo "CPU: $CORES core | RAM: ${RAM_MB} MB"
             lsblk -dno NAME,SIZE,TYPE | awk '$3=="disk"{print "Disk: /dev/"$1" "$2}'
+          }
+
+          netcheck() {
+            local host=boinc.berkeley.edu ip="" gw=""
+            for _ in {1..45}; do
+              ip=$(ip -4 -o addr show scope global | awk '{print $2" "$4; exit}')
+              gw=$(ip route show default | awk '{print $3; exit}')
+              [[ -n $ip && -n $gw ]] && getent hosts "$host" >/dev/null && break
+              sleep 2
+            done
+            echo "IP: ${ip:-KHONG CO (kiem tra day mang / Virtual Switch)}"
+            echo "Gateway: ${gw:-KHONG CO}"
+            getent hosts "$host" >/dev/null || { echo "DNS: LOI"; return 1; }
+            echo "DNS: OK"
+            timeout 15 bash -c "</dev/tcp/$host/443" 2>/dev/null || { echo "HTTPS (cong 443): LOI"; return 1; }
+            echo "HTTPS (cong 443): OK"
           }
 
           install_os() {
@@ -53,7 +75,7 @@ jobs:
             [[ -n ${DISK:-} ]] || die "Chua chon o dia"
             SIZE_GB=$(( $(blockdev --getsize64 "$DISK") / 1073741824 ))
             (( SIZE_GB >= 8 )) || die "O dia can tu 8 GB"
-            read -rp "XOA TOAN BO $DISK (${SIZE_GB} GB). Go YES de cai: " ok
+            if (( TEST )); then ok=YES; else read -rp "XOA TOAN BO $DISK (${SIZE_GB} GB). Go YES de cai: " ok; fi
             [[ $ok == YES ]] || die "Da huy"
 
             parted -s "$DISK" mklabel gpt mkpart bios 1MiB 3MiB set 1 bios_grub on mkpart esp fat32 3MiB 67MiB set 2 esp on mkpart root ext4 67MiB 100% || die "Chia o that bai"
@@ -98,6 +120,7 @@ jobs:
             chroot /mnt update-grub || die "Tao menu GRUB that bai"
 
             sync; umount -R /mnt
+            if (( TEST )); then echo "BOINCTEST: INSTALL_OK"; systemctl poweroff; return; fi
             read -rp "Xong! Rut USB/thao ISO roi nhan Enter de khoi dong lai."
             reboot
           }
@@ -159,8 +182,7 @@ jobs:
             echo "Cho BOINC va mang..."
             systemctl start boinc-client
             for _ in {1..30}; do bc --client_version >/dev/null && break; sleep 2; done
-            for _ in {1..30}; do getent hosts boinc.berkeley.edu >/dev/null && break; sleep 2; done
-            getent hosts boinc.berkeley.edu >/dev/null || echo "CANH BAO: chua co mang (kiem tra Virtual Switch)"
+            netcheck || echo "CANH BAO: mang chua on"
             tune
             until attached; do
               echo "Chua dang nhap du an nao."
@@ -172,8 +194,23 @@ jobs:
             echo "Go 'boinc-menu' de kiem tra lai."
           }
 
+          test_boot() {
+            netcheck || die "Mang loi"
+            systemctl start boinc-client
+            for _ in {1..30}; do bc --client_version >/dev/null && break; sleep 2; done
+            bc --client_version || die "BOINC client khong chay"
+            tune
+            echo "BOINCTEST: BOOT_OK"
+            systemctl poweroff
+          }
+
           [[ $EUID -eq 0 ]] || die "Can chay bang root"
-          if grep -q 'boot=live' /proc/cmdline; then install_os; else check; fi
+          [[ ${1:-} == net ]] && { netcheck; exit; }
+          # Khi dang test, chi service (--test) duoc chay, console bo qua
+          (( TEST )) && [[ ${1:-} != --test ]] && exit 0
+          if grep -q 'boot=live' /proc/cmdline; then install_os
+          elif (( TEST )); then test_boot
+          else check; fi
           MENU
 
       - name: Build ISO (Debian 13)
@@ -223,7 +260,17 @@ jobs:
           printf '[Match]\nName=en* eth*\n[Network]\nDHCP=yes\n' > $I/etc/systemd/network/20-dhcp.network
           printf '[Service]\nExecStart=\nExecStart=-/sbin/agetty --autologin root --noclear %%I $TERM\n' > $I/etc/systemd/system/getty@tty1.service.d/zz-boinc.conf
           echo '[ "$(tty)" = /dev/tty1 ] && /usr/local/sbin/boinc-menu' > $I/root/.profile
-          printf '#!/bin/sh\nsystemctl enable systemd-networkd systemd-resolved boinc-client\n' > config/hooks/normal/0100-boinc.hook.chroot
+          printf '#!/bin/sh\nsystemctl enable systemd-networkd systemd-resolved boinc-client boinc-test\n' > config/hooks/normal/0100-boinc.hook.chroot
+          cat > $I/etc/systemd/system/boinc-test.service <<'UNIT'
+          [Unit]
+          Description=BOINC OS tu test (chi chay trong QEMU cua workflow)
+          After=multi-user.target
+          [Service]
+          Type=oneshot
+          ExecStart=/bin/sh -c 'grep -qx boinctest /sys/class/dmi/id/product_serial 2>/dev/null || exit 0; T=/dev/ttyAMA0; [ -c $T ] || T=/dev/ttyS0; exec /usr/local/sbin/boinc-menu --test >$T 2>&1'
+          [Install]
+          WantedBy=multi-user.target
+          UNIT
           cat > config/hooks/normal/0900-slim.hook.chroot <<'SLIM'
           #!/bin/sh
           rm -rf /usr/share/doc/* /usr/share/man/* /usr/share/info/* /usr/share/locale/*
@@ -246,6 +293,62 @@ jobs:
           BUILD
           docker run --rm --privileged -e ARCH=${{ matrix.arch }} -v "$PWD:/src" debian:trixie bash /src/build.sh
 
+      - name: Boot thu ISO (cai vao o ao roi khoi dong lai)
+        run: |
+          sudo apt-get update
+          if [ "${{ matrix.arch }}" = amd64 ]; then
+            sudo apt-get install -y qemu-system-x86 qemu-utils ovmf
+          else
+            sudo apt-get install -y qemu-system-arm qemu-utils qemu-efi-aarch64
+          fi
+          [ -e /dev/kvm ] && sudo chmod 666 /dev/kvm
+          cat > test.sh <<'TEST'
+          set -eu
+          ARCH=$1
+          ISO=boincos-$ARCH.iso
+
+          # nhan Enter vai lan de qua menu boot
+          keys() { for _ in $(seq 12); do sleep 10; echo "sendkey ret"; done; sleep 3600; }
+
+          run() { # $1=ten log, $2=firmware, con lai la tham so o dia
+            local log=$1.log fw=$2; shift 2
+            local q=()
+            if [ "$ARCH" = amd64 ]; then
+              q=(qemu-system-x86_64 -machine q35 -cpu max)
+              [ "$fw" = uefi ] && q+=(-bios /usr/share/ovmf/OVMF.fd)
+            else
+              q=(qemu-system-aarch64 -machine virt -cpu cortex-a72 -bios /usr/share/qemu-efi-aarch64/QEMU_EFI.fd
+                 -device ramfb -device qemu-xhci -device usb-kbd)
+            fi
+            timeout 2400 "${q[@]}" -accel kvm -accel tcg -m 2048 -smp 2 \
+              -smbios type=1,serial=boinctest -nic user,model=virtio-net-pci \
+              -display none -serial "file:$log" -monitor stdio "$@" < <(keys 2>/dev/null) >/dev/null || true
+            cat "$log"
+          }
+
+          FIRMWARE="uefi"
+          [ "$ARCH" = amd64 ] && FIRMWARE="bios uefi"
+          for fw in $FIRMWARE; do
+            echo "=== $ARCH / $fw: cai dat tu ISO ==="
+            CD=(-cdrom "$ISO")
+            [ "$ARCH" = arm64 ] && CD=(-drive "file=$ISO,if=none,id=cd,media=cdrom,readonly=on" -device usb-storage,drive=cd)
+            qemu-img create -f qcow2 disk.qcow2 10G
+            run "install-$fw" "$fw" -drive file=disk.qcow2,if=virtio "${CD[@]}"
+            grep -q "BOINCTEST: INSTALL_OK" "install-$fw.log"
+            echo "=== $ARCH / $fw: khoi dong tu o dia ==="
+            run "boot-$fw" "$fw" -drive file=disk.qcow2,if=virtio
+            grep -q "BOINCTEST: BOOT_OK" "boot-$fw.log"
+          done
+          TEST
+          bash test.sh ${{ matrix.arch }}
+
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: log-${{ matrix.arch }}
+          path: "*.log"
+          if-no-files-found: ignore
+
       - uses: actions/upload-artifact@v4
         with:
           name: iso-${{ matrix.arch }}
@@ -258,6 +361,7 @@ jobs:
     steps:
       - uses: actions/download-artifact@v4
         with:
+          pattern: iso-*
           merge-multiple: true
       - name: Dang ISO len Releases
         env:
