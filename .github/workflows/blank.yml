@@ -267,7 +267,7 @@ jobs:
           After=multi-user.target
           [Service]
           Type=oneshot
-          ExecStart=/bin/sh -c 'grep -qx boinctest /sys/class/dmi/id/product_serial 2>/dev/null || exit 0; T=/dev/ttyAMA0; [ -c $T ] || T=/dev/ttyS0; exec /usr/local/sbin/boinc-menu --test >$T 2>&1'
+          ExecStart=/bin/sh -c 'grep -qx boinctest /sys/class/dmi/id/product_serial 2>/dev/null || exit 0; T=/dev/ttyAMA0; [ -c $$T ] || T=/dev/ttyS0; systemctl mask --runtime --now serial-getty@ttyAMA0.service serial-getty@ttyS0.service >/dev/null 2>&1; echo "BOINCTEST: START" >$$T; exec /usr/local/sbin/boinc-menu --test >$$T 2>&1'
           [Install]
           WantedBy=multi-user.target
           UNIT
